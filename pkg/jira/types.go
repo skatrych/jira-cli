@@ -142,9 +142,12 @@ type Field struct {
 
 // IssueTypeField holds issue field info.
 type IssueTypeField struct {
-	Name   string `json:"name"`
-	Key    string `json:"key"`
-	Schema struct {
+	Name string `json:"name"`
+	Key  string `json:"key"`
+	// Required indicates if the field is mandatory on the create screen.
+	// Present in /issue/createmeta response.
+	Required bool `json:"required"`
+	Schema   struct {
 		DataType string `json:"type"`
 		Items    string `json:"items,omitempty"`
 	} `json:"schema"`

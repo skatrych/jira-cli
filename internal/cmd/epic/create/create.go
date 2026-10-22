@@ -1,6 +1,9 @@
 package create
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -85,6 +88,13 @@ func create(cmd *cobra.Command, _ []string) {
 		}
 	}
 
+	metaFields, err := cc.getCreateMetaIssueTypeFields(project)
+	if err == nil && len(metaFields) > 0 {
+		cmdutil.ExitIfError(cc.promptForMissingRequiredFields(metaFields))
+	} else if err != nil && cc.params.NoInput && !isCreateMetaBlocked(err) {
+		cmdutil.ExitIfError(err)
+	}
+
 	if !params.NoInput {
 		err := cmdcommon.HandleNoInput(params)
 		cmdutil.ExitIfError(err)
@@ -94,39 +104,53 @@ func create(cmd *cobra.Command, _ []string) {
 	params.Assignee = cmdcommon.GetRelevantUser(client, project, params.Assignee)
 
 	key, err := func() (string, error) {
-		s := cmdutil.Info("Creating an epic...")
-		defer s.Stop()
+		for attempt := 0; attempt < 2; attempt++ {
+			cr := jira.CreateRequest{
+				Project:         project,
+				IssueType:       jira.IssueTypeEpic,
+				Summary:         params.Summary,
+				Body:            params.Body,
+				Reporter:        params.Reporter,
+				Assignee:        params.Assignee,
+				Priority:        params.Priority,
+				Labels:          params.Labels,
+				Components:      params.Components,
+				FixVersions:     params.FixVersions,
+				AffectsVersions: params.AffectsVersions,
+				CustomFields:    params.CustomFields,
+				EpicField:       viper.GetString("epic.name"),
+			}
+			if projectType != jira.ProjectTypeNextGen {
+				cr.Name = params.Name
+			}
+			cr.ForProjectType(projectType)
+			cr.ForInstallationType(installation)
+			cr.WithCustomFields(cmdcommon.MergeCreateMetaAndConfiguredFields(metaFields))
+			if configuredCustomFields, err := cmdcommon.GetConfiguredCustomFields(); err == nil {
+				cmdcommon.ValidateCustomFields(cr.CustomFields, configuredCustomFields)
+			}
 
-		cr := jira.CreateRequest{
-			Project:         project,
-			IssueType:       jira.IssueTypeEpic,
-			Summary:         params.Summary,
-			Body:            params.Body,
-			Reporter:        params.Reporter,
-			Assignee:        params.Assignee,
-			Priority:        params.Priority,
-			Labels:          params.Labels,
-			Components:      params.Components,
-			FixVersions:     params.FixVersions,
-			AffectsVersions: params.AffectsVersions,
-			CustomFields:    params.CustomFields,
-			EpicField:       viper.GetString("epic.name"),
-		}
-		if projectType != jira.ProjectTypeNextGen {
-			cr.Name = params.Name
-		}
-		cr.ForProjectType(projectType)
-		cr.ForInstallationType(installation)
-		if configuredCustomFields, err := cmdcommon.GetConfiguredCustomFields(); err == nil {
-			cmdcommon.ValidateCustomFields(cr.CustomFields, configuredCustomFields)
-			cr.WithCustomFields(configuredCustomFields)
-		}
+			s := cmdutil.Info("Creating an epic...")
+			resp, err := client.CreateV2(&cr)
+			s.Stop()
+			if err == nil {
+				return resp.Key, nil
+			}
 
-		resp, err := client.CreateV2(&cr)
-		if err != nil {
+			if attempt == 0 && !params.NoInput {
+				cmdutil.Warn("Jira rejected create request. Prompting for required fields and retrying...")
+				updated, perr := cc.promptForMissingFieldsFromCreateError(err)
+				if perr != nil {
+					return "", perr
+				}
+				if updated {
+					continue
+				}
+			}
+
 			return "", err
 		}
-		return resp.Key, nil
+		return "", fmt.Errorf("unable to create epic after retry")
 	}()
 
 	cmdutil.ExitIfError(err)
@@ -194,6 +218,159 @@ func (cc *createCmd) getQuestions(projectType string) []*survey.Question {
 type createCmd struct {
 	client *jira.Client
 	params *cmdcommon.CreateParams
+}
+
+func isCreateMetaBlocked(err error) bool {
+	e, ok := err.(*jira.ErrUnexpectedResponse)
+	return ok && e.StatusCode == 404
+}
+
+func (cc *createCmd) getCreateMetaIssueTypeFields(project string) (map[string]jira.IssueTypeField, error) {
+	resp, err := cc.client.GetCreateMeta(&jira.CreateMetaRequest{
+		Projects:       project,
+		IssueTypeNames: jira.IssueTypeEpic,
+		Expand:         "projects.issuetypes.fields",
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range resp.Projects {
+		if !strings.EqualFold(p.Key, project) {
+			continue
+		}
+		for _, it := range p.IssueTypes {
+			if strings.EqualFold(it.Name, jira.IssueTypeEpic) || strings.EqualFold(it.Handle, jira.IssueTypeEpic) {
+				return it.Fields, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("unable to load create metadata for issue type %q", jira.IssueTypeEpic)
+}
+
+func (cc *createCmd) promptForMissingFieldsFromCreateError(err error) (bool, error) {
+	e, ok := err.(*jira.ErrUnexpectedResponse)
+	if !ok || e.StatusCode != 400 || len(e.Body.Errors) == 0 {
+		return false, nil
+	}
+
+	missing := make([]struct {
+		Key  string
+		Name string
+		Msg  string
+	}, 0)
+
+	for k, v := range e.Body.Errors {
+		if !strings.HasPrefix(strings.ToLower(k), "customfield_") {
+			continue
+		}
+		msgLower := strings.ToLower(v)
+		if !strings.Contains(msgLower, "add value") && !strings.Contains(msgLower, "required") && !strings.Contains(msgLower, "specify a value") {
+			continue
+		}
+
+		name := k
+		if parts := strings.Split(v, " for "); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+			name = strings.TrimSpace(parts[1])
+		}
+		missing = append(missing, struct {
+			Key  string
+			Name string
+			Msg  string
+		}{Key: k, Name: name, Msg: v})
+	}
+
+	if len(missing) == 0 {
+		return false, nil
+	}
+
+	for _, f := range missing {
+		ans := struct{ Val string }{}
+		q := &survey.Question{
+			Name: "val",
+			Prompt: &survey.Input{
+				Message: fmt.Sprintf("%s (required)", f.Name),
+				Help:    fmt.Sprintf("%s: %s", f.Key, f.Msg),
+			},
+			Validate: survey.Required,
+		}
+		if err := survey.Ask([]*survey.Question{q}, &ans); err != nil {
+			return false, err
+		}
+		if cc.params.CustomFields == nil {
+			cc.params.CustomFields = make(map[string]string)
+		}
+		cc.params.CustomFields[f.Key] = ans.Val
+	}
+
+	return true, nil
+}
+
+func (cc *createCmd) promptForMissingRequiredFields(fields map[string]jira.IssueTypeField) error {
+	missing := cc.missingRequiredFields(fields)
+	if len(missing) == 0 {
+		return nil
+	}
+
+	if cc.params.NoInput {
+		names := make([]string, 0, len(missing))
+		for _, f := range missing {
+			names = append(names, fmt.Sprintf("%s (%s)", f.Name, f.Key))
+		}
+		return fmt.Errorf(
+			"missing required field(s): %s\nProvide them via --custom (by field name, or by key like --custom %s=value).",
+			strings.Join(names, ", "),
+			missing[0].Key,
+		)
+	}
+
+	for _, f := range missing {
+		ans := struct{ Val string }{}
+		q := &survey.Question{
+			Name: "val",
+			Prompt: &survey.Input{
+				Message: fmt.Sprintf("%s (required)", f.Name),
+				Help:    fmt.Sprintf("Field key: %s", f.Key),
+			},
+			Validate: survey.Required,
+		}
+		if err := survey.Ask([]*survey.Question{q}, &ans); err != nil {
+			return err
+		}
+		if cc.params.CustomFields == nil {
+			cc.params.CustomFields = make(map[string]string)
+		}
+		cc.params.CustomFields[f.Key] = ans.Val
+	}
+	return nil
+}
+
+func (cc *createCmd) missingRequiredFields(fields map[string]jira.IssueTypeField) []jira.IssueTypeField {
+	out := make([]jira.IssueTypeField, 0)
+	for key, f := range fields {
+		if !f.Required {
+			continue
+		}
+
+		switch strings.ToLower(key) {
+		case "project", "issuetype":
+			continue
+		case "summary":
+			if cc.params.Summary == "" {
+				out = append(out, f)
+			}
+			continue
+		case "description":
+			if cc.params.Body == "" {
+				out = append(out, f)
+			}
+			continue
+		}
+
+		if !cmdcommon.HasCustomFieldValue(cc.params.CustomFields, f) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func (cc *createCmd) isNonInteractive() bool {

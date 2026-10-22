@@ -3,6 +3,7 @@ package create
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/spf13/cobra"
@@ -96,6 +97,19 @@ func create(cmd *cobra.Command, _ []string) {
 	cmdutil.ExitIfError(cc.setIssueTypes())
 	cmdutil.ExitIfError(cc.askQuestions())
 
+	// Load create metadata after issue type is finalized so we can:
+	// - prompt for required custom fields in interactive mode
+	// - fail early in no-input mode with a clear error
+	// - allow passing `--custom customfield_XXXXX=value` without prior config
+	metaFields, err := cc.getCreateMetaIssueTypeFields(project)
+	if err == nil && len(metaFields) > 0 {
+		cmdutil.ExitIfError(cc.promptForMissingRequiredFields(metaFields))
+	} else if err != nil && cc.params.NoInput && !isCreateMetaBlocked(err) {
+		// In non-interactive flows, createmeta failures can be confusing, but we still
+		// want to avoid a surprise server-side validation error when required fields exist.
+		cmdutil.ExitIfError(err)
+	}
+
 	if !params.NoInput {
 		err := cmdcommon.HandleNoInput(params)
 		cmdutil.ExitIfError(err)
@@ -105,38 +119,57 @@ func create(cmd *cobra.Command, _ []string) {
 	params.Assignee = cmdcommon.GetRelevantUser(client, project, params.Assignee)
 
 	issue, err := func() (*jira.CreateResponse, error) {
-		s := cmdutil.Info("Creating an issue...")
-		defer s.Stop()
+		for attempt := 0; attempt < 2; attempt++ {
+			cr := jira.CreateRequest{
+				Project:          project,
+				IssueType:        params.IssueType,
+				ParentIssueKey:   params.ParentIssueKey,
+				Summary:          params.Summary,
+				Body:             params.Body,
+				Reporter:         params.Reporter,
+				Assignee:         params.Assignee,
+				Priority:         params.Priority,
+				Labels:           params.Labels,
+				Components:       params.Components,
+				FixVersions:      params.FixVersions,
+				AffectsVersions:  params.AffectsVersions,
+				OriginalEstimate: params.OriginalEstimate,
+				CustomFields:     params.CustomFields,
+				EpicField:        viper.GetString("epic.link"),
+			}
+			cr.ForProjectType(projectType)
+			cr.ForInstallationType(installation)
+			cr.WithCustomFields(cmdcommon.MergeCreateMetaAndConfiguredFields(metaFields))
+			if configuredCustomFields, err := cmdcommon.GetConfiguredCustomFields(); err == nil {
+				cmdcommon.ValidateCustomFields(cr.CustomFields, configuredCustomFields)
+			}
 
-		cr := jira.CreateRequest{
-			Project:          project,
-			IssueType:        params.IssueType,
-			ParentIssueKey:   params.ParentIssueKey,
-			Summary:          params.Summary,
-			Body:             params.Body,
-			Reporter:         params.Reporter,
-			Assignee:         params.Assignee,
-			Priority:         params.Priority,
-			Labels:           params.Labels,
-			Components:       params.Components,
-			FixVersions:      params.FixVersions,
-			AffectsVersions:  params.AffectsVersions,
-			OriginalEstimate: params.OriginalEstimate,
-			CustomFields:     params.CustomFields,
-			EpicField:        viper.GetString("epic.link"),
-		}
-		cr.ForProjectType(projectType)
-		cr.ForInstallationType(installation)
-		if configuredCustomFields, err := cmdcommon.GetConfiguredCustomFields(); err == nil {
-			cmdcommon.ValidateCustomFields(cr.CustomFields, configuredCustomFields)
-			cr.WithCustomFields(configuredCustomFields)
-		}
+			if handle := cmdutil.GetSubtaskHandle(params.IssueType, cc.issueTypes); handle != "" {
+				cr.SubtaskField = handle
+			}
 
-		if handle := cmdutil.GetSubtaskHandle(params.IssueType, cc.issueTypes); handle != "" {
-			cr.SubtaskField = handle
-		}
+			s := cmdutil.Info("Creating an issue...")
+			resp, err := client.CreateV2(&cr)
+			s.Stop()
+			if err == nil {
+				return resp, nil
+			}
 
-		return client.CreateV2(&cr)
+			// If Jira returns 400 with missing required fields, prompt for them and retry.
+			if attempt == 0 && !params.NoInput {
+				cmdutil.Warn("Jira rejected create request. Prompting for required fields and retrying...")
+				updated, perr := cc.promptForMissingFieldsFromCreateError(err)
+				if perr != nil {
+					return nil, perr
+				}
+				if updated {
+					continue
+				}
+			}
+
+			return nil, err
+		}
+		return nil, fmt.Errorf("unable to create issue after retry")
 	}()
 
 	cmdutil.ExitIfError(err)
@@ -162,6 +195,177 @@ type createCmd struct {
 	client     *jira.Client
 	issueTypes []*jira.IssueType
 	params     *cmdcommon.CreateParams
+}
+
+func isCreateMetaBlocked(err error) bool {
+	e, ok := err.(*jira.ErrUnexpectedResponse)
+	return ok && e.StatusCode == 404
+}
+
+func (cc *createCmd) getCreateMetaIssueTypeFields(project string) (map[string]jira.IssueTypeField, error) {
+	if cc.params.IssueType == "" {
+		return nil, fmt.Errorf("issue type is required to load create metadata")
+	}
+	resp, err := cc.client.GetCreateMeta(&jira.CreateMetaRequest{
+		Projects:       project,
+		IssueTypeNames: cc.params.IssueType,
+		Expand:         "projects.issuetypes.fields",
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range resp.Projects {
+		if !strings.EqualFold(p.Key, project) {
+			continue
+		}
+		for _, it := range p.IssueTypes {
+			if strings.EqualFold(it.Name, cc.params.IssueType) || strings.EqualFold(it.Handle, cc.params.IssueType) {
+				return it.Fields, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("unable to load create metadata for issue type %q", cc.params.IssueType)
+}
+
+func (cc *createCmd) promptForMissingFieldsFromCreateError(err error) (bool, error) {
+	e, ok := err.(*jira.ErrUnexpectedResponse)
+	if !ok || e.StatusCode != 400 || len(e.Body.Errors) == 0 {
+		return false, nil
+	}
+
+	missing := make([]struct {
+		Key  string
+		Name string
+		Msg  string
+	}, 0)
+
+	for k, v := range e.Body.Errors {
+		// Most Jira required custom fields show up as:
+		//   customfield_12144: Add value for ownership
+		if !strings.HasPrefix(strings.ToLower(k), "customfield_") {
+			continue
+		}
+		msgLower := strings.ToLower(v)
+		if !strings.Contains(msgLower, "add value") && !strings.Contains(msgLower, "required") && !strings.Contains(msgLower, "specify a value") {
+			continue
+		}
+
+		name := k
+		if parts := strings.Split(v, " for "); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+			name = strings.TrimSpace(parts[1])
+		}
+		missing = append(missing, struct {
+			Key  string
+			Name string
+			Msg  string
+		}{Key: k, Name: name, Msg: v})
+	}
+
+	if len(missing) == 0 {
+		return false, nil
+	}
+
+	for _, f := range missing {
+		ans := struct{ Val string }{}
+		q := &survey.Question{
+			Name: "val",
+			Prompt: &survey.Input{
+				Message: fmt.Sprintf("%s (required)", f.Name),
+				Help:    fmt.Sprintf("%s: %s", f.Key, f.Msg),
+			},
+			Validate: survey.Required,
+		}
+		if err := survey.Ask([]*survey.Question{q}, &ans); err != nil {
+			return false, err
+		}
+		if cc.params.CustomFields == nil {
+			cc.params.CustomFields = make(map[string]string)
+		}
+		cc.params.CustomFields[f.Key] = ans.Val
+	}
+
+	return true, nil
+}
+
+func (cc *createCmd) promptForMissingRequiredFields(fields map[string]jira.IssueTypeField) error {
+	missing := cc.missingRequiredFields(fields)
+	if len(missing) == 0 {
+		return nil
+	}
+
+	if cc.params.NoInput {
+		names := make([]string, 0, len(missing))
+		for _, f := range missing {
+			names = append(names, fmt.Sprintf("%s (%s)", f.Name, f.Key))
+		}
+		return fmt.Errorf(
+			"missing required field(s): %s\nProvide them via --custom (by field name, or by key like --custom %s=value).",
+			strings.Join(names, ", "),
+			missing[0].Key,
+		)
+	}
+
+	// Interactive: ask for values for missing required fields and store them as custom fields.
+	for _, f := range missing {
+		ans := struct{ Val string }{}
+		q := &survey.Question{
+			Name: "val",
+			Prompt: &survey.Input{
+				Message: fmt.Sprintf("%s (required)", f.Name),
+				Help:    fmt.Sprintf("Field key: %s", f.Key),
+			},
+			Validate: survey.Required,
+		}
+		if err := survey.Ask([]*survey.Question{q}, &ans); err != nil {
+			return err
+		}
+		if cc.params.CustomFields == nil {
+			cc.params.CustomFields = make(map[string]string)
+		}
+		cc.params.CustomFields[f.Key] = ans.Val
+	}
+	return nil
+}
+
+func (cc *createCmd) missingRequiredFields(fields map[string]jira.IssueTypeField) []jira.IssueTypeField {
+	out := make([]jira.IssueTypeField, 0)
+	for key, f := range fields {
+		if !f.Required {
+			continue
+		}
+
+		switch strings.ToLower(key) {
+		case "project", "issuetype":
+			continue
+		case "summary":
+			if cc.params.Summary == "" {
+				out = append(out, f)
+			}
+			continue
+		case "description":
+			if cc.params.Body == "" {
+				out = append(out, f)
+			}
+			continue
+		case "parent":
+			if cc.params.ParentIssueKey == "" {
+				out = append(out, f)
+			}
+			continue
+		case "priority":
+			if cc.params.Priority == "" {
+				out = append(out, f)
+			}
+			continue
+		}
+
+		// For custom fields and any other required fields exposed via createmeta,
+		// allow specifying via `--custom` either by normalized name or by key.
+		if !cmdcommon.HasCustomFieldValue(cc.params.CustomFields, f) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func (cc *createCmd) setIssueTypes() error {

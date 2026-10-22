@@ -228,16 +228,30 @@ func (*Client) getRequestData(req *CreateRequest) *createRequest {
 }
 
 func constructCustomFields(fields map[string]string, configuredFields []IssueTypeField, data *createRequest) {
-	if len(fields) == 0 || len(configuredFields) == 0 {
+	if len(fields) == 0 {
 		return
 	}
 
 	data.Fields.M.customFields = make(customField)
 
+	// If we don't have schema information (createmeta is blocked and user didn't configure fields),
+	// still allow passing raw Jira custom field keys directly.
+	//
+	// Note: this won't work for option/array fields that require structured payload, but it
+	// unblocks common required text fields like "Ownership".
+	if len(configuredFields) == 0 {
+		for k, v := range fields {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(k)), "customfield_") {
+				data.Fields.M.customFields[k] = v
+			}
+		}
+		return
+	}
+
 	for key, val := range fields {
 		for _, configured := range configuredFields {
 			identifier := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(configured.Name)), " ", "-")
-			if identifier != strings.ToLower(key) {
+			if identifier != strings.ToLower(key) && !strings.EqualFold(configured.Key, key) {
 				continue
 			}
 
